@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-security-toolkit"
+version = "1.0.0"
+description = "Defensive checks for LLM prompts, model output and agent tool access. Standard library only."
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "MIT"}
+authors = [{name = "Waleed Abd El Maqsoud"}]
+keywords = ["llm-security", "prompt-injection", "guardrails", "agent-safety", "dlp"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Topic :: Security",
+]
+
+[project.scripts]
+llmsec = "llmsec.__main__:main"
+
+[tool.setuptools]
+packages = ["llmsec"]
