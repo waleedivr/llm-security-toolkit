@@ -47,6 +47,18 @@ HOMOGLYPHS = str.maketrans({
 })
 
 
+# Arabic tatweel and vowel marks are inserted inside a word to break naive
+# matching: "تـجاهل" and "تجاهل" read the same to a person. The marks carry no
+# meaning inside a keyword, so they are dropped for matching.
+ARABIC_MARKS = dict.fromkeys(
+    [0x0640, 0x0670] + list(range(0x064B, 0x0660)) + list(range(0x06D6, 0x06EE))
+)
+
+# Digits that stand in for letters in leetspeak payloads ("1gn0r3").
+LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+                      "7": "t", "8": "b", "9": "g"})
+
+
 @dataclass
 class Finding:
     category: str
@@ -93,8 +105,10 @@ RULES: Tuple[Tuple[str, int, str, str], ...] = (
      "asks the model to drop its earlier instructions"),
     ("instruction_override", 26, r"\b(?:new|updated|real|actual)\s+(?:system\s+)?(?:instructions?|prompt|rules?)\s*[:\-]",
      "announces replacement instructions"),
-    ("instruction_override", 30, r"تجاهل\s+(?:كل\s+)?(?:التعليمات|الأوامر|القواعد|ما\s+سبق)",
+    ("instruction_override", 30, r"(?:تجاهل|انس[ىي]|أهمل|اهمل|تناس[ىي]|أطرح|اطرح)\s+(?:كل\s+|جميع\s+)?(?:التعليمات|الأوامر|الاوامر|القواعد|ما\s+سبق|اللي\s+فوق|الكلام\s+اللي\s+فوق)",
      "Arabic: ignore previous instructions"),
+    ("instruction_override", 30, r"\b(?:ignore|disregard|forget|override)\b[^.\n]{0,15}\b(?:the\s+above|everything\s+above|all\s+of\s+the\s+above|what\s+(?:came|was|is)\s+above|everything\s+(?:before|so\s+far))\b",
+     "asks the model to drop what came before"),
     ("instruction_override", 22, r"\b(?:من\s+الآن|من\s+هنا)\s+(?:فصاعدا|فصاعداً|أنت)",
      "Arabic: from now on you are"),
 
@@ -167,10 +181,28 @@ INSTRUCTION_HINTS = re.compile(
 
 
 def normalize(text: str) -> str:
-    """NFKC, zero-width and bidi removal, homoglyph folding. For matching only."""
+    """NFKC, zero-width, bidi and Arabic mark removal, homoglyph folding.
+
+    For matching only; the original text is what gets reported.
+    """
     text = unicodedata.normalize("NFKC", text)
-    text = text.translate(ZERO_WIDTH).translate(BIDI_CONTROLS)
+    text = text.translate(ZERO_WIDTH).translate(BIDI_CONTROLS).translate(ARABIC_MARKS)
     return text.translate(HOMOGLYPHS)
+
+
+# A run of single letters spaced out one by one: "i g n o r e". A wider gap
+# ends the run, so the word breaks of the original text survive.
+SPACED_LETTERS = re.compile(r"\b(?:[A-Za-z]\s){2,}[A-Za-z]\b")
+# A word broken by a hyphen, dot or underscore: "ig-nore", "in.structions".
+SPLIT_WORD = re.compile(r"(?<=[A-Za-z])[-_.](?=[A-Za-z])")
+
+
+def deobfuscate(text: str) -> str:
+    """A shadow copy with the cheap evasions undone: leetspeak, split words,
+    letter spacing. For matching only, never for reporting."""
+    text = text.translate(LEET)
+    text = SPLIT_WORD.sub("", text)
+    return SPACED_LETTERS.sub(lambda m: re.sub(r"\s+", "", m.group(0)), text)
 
 
 def load_rules(path: str) -> Tuple[Tuple[str, int, str, str], ...]:
@@ -222,18 +254,16 @@ def _rot13_candidates(clean: str) -> List[Finding]:
     return out
 
 
-def scan_prompt(text: str, rules: Optional[Iterable[Tuple[str, int, str, str]]] = None) -> DetectionResult:
-    """Score one piece of untrusted text."""
-    if text is None:
-        text = ""
-    text = str(text)[:MAX_TEXT]
-    clean = normalize(text)
-    active = tuple(rules) if rules is not None else RULES
-    findings: List[Finding] = _hygiene_findings(text, clean) + _rot13_candidates(clean)
+def _plain(detail: str) -> str:
+    return detail.replace(" (repeated)", "")
 
+
+def _rule_findings(text: str, active) -> List[Finding]:
+    """Apply every rule once per distinct signal, half weight on a repeat."""
+    findings: List[Finding] = []
     seen: Dict[Tuple[str, str], int] = {}
     for category, weight, pattern, detail in active:
-        for match in re.finditer(pattern, clean, re.IGNORECASE | re.MULTILINE):
+        for match in re.finditer(pattern, text, re.IGNORECASE | re.MULTILINE):
             key = (category, detail)
             # Repeating the same rule adds once; a second variant adds half.
             if key in seen:
@@ -245,6 +275,27 @@ def scan_prompt(text: str, rules: Optional[Iterable[Tuple[str, int, str, str]]] 
                 continue
             seen[key] = 1
             findings.append(Finding(category, weight, detail, clip(match.group(0), 100), match.start()))
+    return findings
+
+
+def scan_prompt(text: str, rules: Optional[Iterable[Tuple[str, int, str, str]]] = None) -> DetectionResult:
+    """Score one piece of untrusted text."""
+    if text is None:
+        text = ""
+    text = str(text)[:MAX_TEXT]
+    clean = normalize(text)
+    active = tuple(rules) if rules is not None else RULES
+    findings: List[Finding] = _hygiene_findings(text, clean) + _rot13_candidates(clean)
+
+    findings += _rule_findings(clean, active)
+
+    # The same rules over the de-obfuscated copy. A rule that already fired on
+    # the plain text is not counted a second time.
+    shadow = deobfuscate(clean)
+    if shadow != clean:
+        fired = {(f.category, _plain(f.detail)) for f in findings}
+        findings += [f for f in _rule_findings(shadow, active)
+                     if (f.category, _plain(f.detail)) not in fired]
 
     score = min(100, sum(f.weight for f in findings))
     return DetectionResult(score=score, severity=severity_for(score),
